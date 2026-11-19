@@ -19,6 +19,7 @@ interface DashboardProps {
 const TABS = [
   { id: 'dashboard', label: '대시보드', icon: Users },
   { id: 'status', label: '인력현황', icon: Users },
+  { id: 'probation', label: '수습현황', icon: Clock },
   { id: 'leaver', label: '입/퇴사자 현황', icon: UserMinus },
   { id: 'expected-leaver', label: '퇴사예정', icon: Clipboard },
   { id: 'org', label: '조직/직급', icon: TrendingUp },
@@ -68,6 +69,38 @@ const getProbationStatus = (emp: Employee): '수습' | '수습종료' | '수습�
   
   const now = new Date();
   return now < endDate ? '수습' : '수습종료';
+};
+
+const getProbationRemainingDays = (hireDateStr: string): number | null => {
+  if (!hireDateStr) return null;
+  const hireDate = new Date(hireDateStr.replace(/\./g, '/'));
+  if (isNaN(hireDate.getTime())) return null;
+  const endDate = new Date(hireDate);
+  endDate.setMonth(endDate.getMonth() + 3);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  endDate.setHours(0, 0, 0, 0);
+  return Math.ceil((endDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+};
+
+const parseBirthDateFromResidentNumber = (residentNumber?: string): string => {
+  if (!residentNumber) return '-';
+  const cleaned = residentNumber.replace(/[^0-9]/g, '');
+  if (cleaned.length < 6) return '-';
+  const yy = cleaned.slice(0, 2);
+  const mm = cleaned.slice(2, 4);
+  const dd = cleaned.slice(4, 6);
+  const genderDigit = cleaned.length >= 7 ? cleaned[6] : '';
+
+  let century = '19';
+  if (genderDigit === '3' || genderDigit === '4' || genderDigit === '7' || genderDigit === '8') {
+    century = '20';
+  } else if (genderDigit === '9' || genderDigit === '0') {
+    century = '18';
+  } else if (!genderDigit && parseInt(yy, 10) <= 25) {
+    century = '20';
+  }
+  return `${century}${yy}.${mm}.${dd}`;
 };
 
 const getYearsOfService = (hireDateStr: string): number => {
@@ -502,6 +535,7 @@ export const Dashboard = ({ token }: DashboardProps) => {
     // Tab filter
     if (activeTab === 'expected-leaver' && !(e.status === '재직' && isFutureDate(e.resignationDate))) return false;
     if (activeTab === 'status' && e.status === '퇴직') return false;
+    if (activeTab === 'probation' && (e.status === '퇴직' || getProbationStatus(e) !== '수습')) return false;
     if (activeTab === 'attendance') {
       if (attendanceStatusFilter === 'active' && e.status === '퇴직') return false;
       if (attendanceStatusFilter === 'retired' && e.status !== '퇴직') return false;
@@ -510,11 +544,13 @@ export const Dashboard = ({ token }: DashboardProps) => {
     // Search filter
     if (searchTerm) {
       const lowerSearch = searchTerm.toLowerCase();
+      const birthDateStr = parseBirthDateFromResidentNumber(e.residentNumber);
       const matches = 
         e.name.toLowerCase().includes(lowerSearch) ||
         e.hq.toLowerCase().includes(lowerSearch) ||
         (e.team || '').toLowerCase().includes(lowerSearch) ||
-        (e.rank || '').toLowerCase().includes(lowerSearch);
+        (e.rank || '').toLowerCase().includes(lowerSearch) ||
+        birthDateStr.includes(lowerSearch);
       if (!matches) return false;
     }
     
@@ -522,12 +558,6 @@ export const Dashboard = ({ token }: DashboardProps) => {
     if (activeTab === 'status' && promotionFilter !== 'all') {
       const promoStatus = getPromotionStatus(e);
       if (promoStatus !== promotionFilter) return false;
-    }
-
-    // Probation filter (applicable for status tab)
-    if (activeTab === 'status' && probationFilter !== 'all') {
-      const probStatus = getProbationStatus(e);
-      if (probStatus !== probationFilter) return false;
     }
     
     return true;
@@ -855,20 +885,19 @@ export const Dashboard = ({ token }: DashboardProps) => {
           </div>
         )}
 
-        {(activeTab === 'status' || activeTab === 'expected-leaver' || activeTab === 'attendance') && (
+        {(activeTab === 'status' || activeTab === 'probation' || activeTab === 'expected-leaver' || activeTab === 'attendance') && (
           <div className="space-y-6">
-            {/* 통합 인력현황 상단 요약 & 원클릭 필터 카드 (기존 인력현황 + 재직기간 + 채용현황 통합) */}
+            {/* 통합 인력현황 상단 요약 & 원클릭 필터 카드 */}
             {activeTab === 'status' && (
               <>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
+                <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                   <button
                     onClick={() => {
                       setPromotionFilter('all');
-                      setProbationFilter('all');
                     }}
                     className={cn(
                       "dashboard-card flex items-center justify-between text-left transition-all cursor-pointer",
-                      promotionFilter === 'all' && probationFilter === 'all'
+                      promotionFilter === 'all'
                         ? "ring-2 ring-blue-500/30 border-blue-300 bg-blue-50/20"
                         : "hover:border-slate-300"
                     )}
@@ -884,46 +913,20 @@ export const Dashboard = ({ token }: DashboardProps) => {
                   </button>
 
                   <button
-                    onClick={() => setProbationFilter(probationFilter === '수습' ? 'all' : '수습')}
-                    className={cn(
-                      "dashboard-card flex items-center justify-between text-left transition-all cursor-pointer",
-                      probationFilter === '수습'
-                        ? "ring-2 ring-amber-500/30 border-amber-300 bg-amber-50/20"
-                        : "hover:border-slate-300"
-                    )}
+                    onClick={() => navigate('/probation')}
+                    className="dashboard-card flex items-center justify-between text-left transition-all cursor-pointer hover:border-amber-300 hover:bg-amber-50/10"
                   >
                     <div>
                       <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">수습 진행 중</p>
                       <h3 className="text-2xl font-bold text-amber-600 mt-1">
                         {activeEmployees.filter(e => getProbationStatus(e) === '수습').length}명
                       </h3>
-                      <p className="text-[11px] text-amber-600/80 mt-0.5">채용·수습 필터</p>
+                      <p className="text-[11px] text-amber-600/80 mt-0.5 flex items-center gap-0.5">
+                        수습현황 메뉴로 이동 <ChevronRight size={11} />
+                      </p>
                     </div>
                     <div className="p-2.5 bg-amber-50 text-amber-600 rounded-xl shrink-0">
                       <Clock size={20} />
-                    </div>
-                  </button>
-
-                  <button
-                    onClick={() => setProbationFilter(probationFilter === '수습종료' ? 'all' : '수습종료')}
-                    className={cn(
-                      "dashboard-card flex items-center justify-between text-left transition-all cursor-pointer",
-                      probationFilter === '수습종료'
-                        ? "ring-2 ring-emerald-500/30 border-emerald-300 bg-emerald-50/20"
-                        : "hover:border-slate-300"
-                    )}
-                  >
-                    <div>
-                      <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">수습 종료</p>
-                      <h3 className="text-2xl font-bold text-emerald-600 mt-1">
-                        {activeEmployees.filter(e => getProbationStatus(e) === '수습종료').length}명
-                      </h3>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        수습없음 {activeEmployees.filter(e => getProbationStatus(e) === '수습없음').length}명
-                      </p>
-                    </div>
-                    <div className="p-2.5 bg-emerald-50 text-emerald-600 rounded-xl shrink-0">
-                      <Target size={20} />
                     </div>
                   </button>
 
@@ -948,7 +951,7 @@ export const Dashboard = ({ token }: DashboardProps) => {
                     </div>
                   </button>
 
-                  <div className="dashboard-card flex flex-col justify-between col-span-2 sm:col-span-1">
+                  <div className="dashboard-card flex flex-col justify-between">
                     <div className="flex items-center justify-between">
                       <div>
                         <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">평균 재직기간</p>
@@ -985,6 +988,54 @@ export const Dashboard = ({ token }: DashboardProps) => {
               </>
             )}
 
+            {/* 수습현황 상단 요약 카드 */}
+            {activeTab === 'probation' && (() => {
+              const probationList = activeEmployees.filter(e => getProbationStatus(e) === '수습');
+              const within30Days = probationList.filter(e => {
+                const d = getProbationRemainingDays(e.hireDate);
+                return d !== null && d >= 0 && d <= 30;
+              }).length;
+              const within14Days = probationList.filter(e => {
+                const d = getProbationRemainingDays(e.hireDate);
+                return d !== null && d >= 0 && d <= 14;
+              }).length;
+
+              return (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+                  <div className="dashboard-card flex items-center justify-between">
+                    <div>
+                      <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">수습 진행 중 인원</p>
+                      <h3 className="text-2xl font-bold text-amber-600 mt-1">{probationList.length}명</h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">수습 종료자는 자동 제외됩니다</p>
+                    </div>
+                    <div className="p-2.5 bg-amber-50 text-amber-600 rounded-xl shrink-0">
+                      <Clock size={20} />
+                    </div>
+                  </div>
+                  <div className="dashboard-card flex items-center justify-between">
+                    <div>
+                      <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">30일 이내 만료 예정</p>
+                      <h3 className="text-2xl font-bold text-blue-600 mt-1">{within30Days}명</h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">만료일 기준 D-30 이하</p>
+                    </div>
+                    <div className="p-2.5 bg-blue-50 text-blue-600 rounded-xl shrink-0">
+                      <Calendar size={20} />
+                    </div>
+                  </div>
+                  <div className="dashboard-card flex items-center justify-between">
+                    <div>
+                      <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">14일 이내 만료 임박</p>
+                      <h3 className="text-2xl font-bold text-rose-600 mt-1">{within14Days}명</h3>
+                      <p className="text-[11px] text-slate-400 mt-0.5">만료일 기준 D-14 이하</p>
+                    </div>
+                    <div className="p-2.5 bg-rose-50 text-rose-600 rounded-xl shrink-0">
+                      <Target size={20} />
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             <motion.div 
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
@@ -993,7 +1044,11 @@ export const Dashboard = ({ token }: DashboardProps) => {
               <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-6 gap-4 border-b border-slate-100 pb-4">
                 <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
                   <h2 className="section-title mb-0 shrink-0">
-                    {activeTab === 'status' ? '통합 인력현황 (인사·재직기간·채용/수습)' : `${TABS.find(t => t.id === activeTab)?.label} 상세 목록`}
+                    {activeTab === 'status'
+                      ? '인력현황 (인사·재직·승진)'
+                      : activeTab === 'probation'
+                        ? '수습현황 (만료일 관리)'
+                        : `${TABS.find(t => t.id === activeTab)?.label} 상세 목록`}
                   </h2>
                   
                   <div className="flex flex-wrap items-center gap-2 flex-grow sm:flex-grow-0 ml-0 lg:ml-2">
@@ -1001,7 +1056,7 @@ export const Dashboard = ({ token }: DashboardProps) => {
                       <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={14} />
                       <input
                         type="text"
-                        placeholder="이름, 본부, 팀, 직급 검색"
+                        placeholder="이름, 생년월일, 팀, 직급 검색"
                         className="pl-9 pr-4 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-blue-500 w-full sm:w-56 focus:bg-white transition-all shadow-sm h-8"
                         value={searchTerm}
                         onChange={(e) => setSearchTerm(e.target.value)}
@@ -1079,7 +1134,7 @@ export const Dashboard = ({ token }: DashboardProps) => {
                                 : "text-slate-500 hover:text-slate-700"
                             )}
                           >
-                            근속·수습
+                            근속현황
                           </button>
                         </div>
 
@@ -1095,17 +1150,6 @@ export const Dashboard = ({ token }: DashboardProps) => {
                           <option value="미대상">미대상</option>
                         </select>
 
-                        <select
-                          value={probationFilter}
-                          onChange={(e) => setProbationFilter(e.target.value as any)}
-                          className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-600 outline-blue-500 focus:bg-white transition-all shadow-sm cursor-pointer h-8"
-                        >
-                          <option value="all">수습여부: 전체</option>
-                          <option value="수습">수습 진행 중</option>
-                          <option value="수습종료">수습종료</option>
-                          <option value="수습없음">수습없음</option>
-                        </select>
-
                         <button 
                           onClick={handleResetAllStatus}
                           className="text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-500 px-2.5 rounded-lg border border-slate-200 transition-colors shadow-sm cursor-pointer shrink-0 h-8"
@@ -1118,15 +1162,18 @@ export const Dashboard = ({ token }: DashboardProps) => {
                 </div>
                 <span className="text-xs text-slate-400 font-mono shrink-0">검색 결과: {filteredEmployees.length}명</span>
               </div>
-              <div className="overflow-x-auto no-scrollbar -mx-4 sm:mx-0 shadow-sm sm:shadow-none border sm:border-0 border-slate-100 rounded-xl sm:rounded-none">
-                <table className="w-full text-xs sm:text-sm border-collapse min-w-full bg-white">
+              <div className="overflow-x-auto -mx-4 sm:mx-0 shadow-sm sm:shadow-none border sm:border-0 border-slate-100 rounded-xl sm:rounded-none">
+                <table className={cn(
+                  "w-full text-[13px] sm:text-sm border-collapse bg-white",
+                  (activeTab === 'status' || activeTab === 'probation') ? "min-w-[980px]" : "min-w-full"
+                )}>
                   <thead>
                     <tr className="border-b border-slate-100 text-left">
                       {activeTab === 'attendance' ? (
                         <>
                           {renderSortableHeader('팀명', 'team', 'left', 'text-xs sm:text-sm')}
                           {renderSortableHeader('직급', 'rank', 'left', 'text-xs sm:text-sm')}
-                          {renderSortableHeader('성명', 'name', 'left', 'min-w-[70px] text-xs sm:text-sm')}
+                          {renderSortableHeader('성명', 'name', 'left', 'min-w-[80px] text-xs sm:text-sm')}
                           {renderSortableHeader('입사일', 'hireDate', 'left', 'text-xs sm:text-sm')}
                           {renderSortableHeader('퇴사일', 'resignationDate', 'left', 'text-xs sm:text-sm')}
                           {renderSortableHeader('발생', 'totalLeave', 'center', 'text-xs sm:text-sm')}
@@ -1134,22 +1181,41 @@ export const Dashboard = ({ token }: DashboardProps) => {
                           {renderSortableHeader('잔여', 'remainingLeave', 'center', 'text-xs sm:text-sm')}
                           <th className="px-2.5 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-right text-xs sm:text-sm whitespace-nowrap">관리</th>
                         </>
+                      ) : activeTab === 'probation' ? (
+                        <>
+                          {renderSortableHeader('성명', 'name', 'left', 'sticky left-0 z-10 bg-slate-50 min-w-[96px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('생년월일', 'birthDate', 'left', 'min-w-[105px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('팀명', 'team', 'left', 'min-w-[110px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('직급', 'rank', 'left', 'min-w-[90px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('입사일', 'hireDate', 'left', 'min-w-[105px] text-[13px] sm:text-sm')}
+                          <th className="px-3 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-left text-[13px] sm:text-sm whitespace-nowrap min-w-[105px]">수습만료일</th>
+                          <th className="px-3 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-center text-[13px] sm:text-sm whitespace-nowrap min-w-[90px]">남은 기간</th>
+                          <th className="px-3 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-center text-[13px] sm:text-sm whitespace-nowrap min-w-[110px]">수습현황</th>
+                          <th className="px-3 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-right text-[13px] sm:text-sm whitespace-nowrap min-w-[72px]">관리</th>
+                        </>
+                      ) : activeTab === 'status' ? (
+                        <>
+                          {renderSortableHeader('성명', 'name', 'left', 'sticky left-0 z-10 bg-slate-50 min-w-[100px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('생년월일', 'birthDate', 'left', 'min-w-[105px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('팀명', 'team', 'left', 'min-w-[110px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('직급', 'rank', 'left', 'min-w-[90px] text-[13px] sm:text-sm')}
+                          {statusViewMode !== 'tenure-hiring' && renderSortableHeader('연차', 'yearsInRank', 'left', 'min-w-[72px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('형태', 'employmentType', 'left', 'min-w-[76px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('입사일', 'hireDate', 'left', 'min-w-[105px] text-[13px] sm:text-sm')}
+                          {statusViewMode !== 'hr' && renderSortableHeader('재직기간', 'duration', 'left', 'min-w-[96px] text-[13px] sm:text-sm')}
+                          {statusViewMode !== 'tenure-hiring' && renderSortableHeader('승진여부', 'promotionStatus', 'center', 'min-w-[96px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('상태', 'status', 'center', 'min-w-[80px] text-[13px] sm:text-sm')}
+                          <th className="px-3 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-right text-[13px] sm:text-sm whitespace-nowrap min-w-[72px]">관리</th>
+                        </>
                       ) : (
                         <>
-                          {renderSortableHeader('성명', 'name', 'left', 'min-w-[70px] text-xs sm:text-sm')}
+                          {renderSortableHeader('성명', 'name', 'left', 'min-w-[80px] text-xs sm:text-sm')}
                           {renderSortableHeader('본부', 'hq', 'left', 'hidden md:table-cell text-xs sm:text-sm')}
                           {renderSortableHeader('팀명', 'team', 'left', 'table-cell text-xs sm:text-sm')}
-                          {renderSortableHeader('직급', 'rank', 'left', activeTab === 'status' ? 'hidden sm:table-cell text-xs sm:text-sm' : 'table-cell text-xs sm:text-sm')}
-                          {activeTab === 'status' && statusViewMode !== 'tenure-hiring' && renderSortableHeader('연차', 'yearsInRank', 'left', 'table-cell text-xs sm:text-sm')}
-                          {activeTab === 'status' && renderSortableHeader('형태', 'employmentType', 'left', 'hidden sm:table-cell text-xs sm:text-sm')}
+                          {renderSortableHeader('직급', 'rank', 'left', 'table-cell text-xs sm:text-sm')}
                           {renderSortableHeader('입사일', 'hireDate', 'left', 'hidden sm:table-cell text-xs sm:text-sm')}
-                          {activeTab === 'status' && statusViewMode !== 'hr' && renderSortableHeader('재직기간', 'duration', 'left', 'hidden sm:table-cell text-xs sm:text-sm')}
-                          {activeTab === 'status' && statusViewMode !== 'hr' && renderSortableHeader('수습현황 (만료일)', 'probationStatus', 'center', 'hidden sm:table-cell text-xs sm:text-sm')}
-                          {activeTab === 'status' && statusViewMode !== 'tenure-hiring' && (
-                            renderSortableHeader('승진 여부', 'promotionStatus', 'center', 'table-cell text-xs sm:text-sm')
-                          )}
                           {activeTab === 'expected-leaver' && renderSortableHeader('퇴사일', 'resignationDate', 'left', 'hidden sm:table-cell text-xs sm:text-sm')}
-                          {renderSortableHeader('상태', 'status', 'center', activeTab === 'status' ? 'hidden sm:table-cell text-xs sm:text-sm' : 'table-cell text-xs sm:text-sm')}
+                          {renderSortableHeader('상태', 'status', 'center', 'table-cell text-xs sm:text-sm')}
                           <th className="px-2.5 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-right text-xs sm:text-sm whitespace-nowrap">관리</th>
                         </>
                       )}
@@ -1178,6 +1244,10 @@ export const Dashboard = ({ token }: DashboardProps) => {
                             comparison = getPrio(a.rank) - getPrio(b.rank);
                           } else if (key === 'name') {
                             comparison = a.name.localeCompare(b.name);
+                          } else if (key === 'birthDate') {
+                            comparison = parseBirthDateFromResidentNumber(a.residentNumber).localeCompare(
+                              parseBirthDateFromResidentNumber(b.residentNumber)
+                            );
                           } else if (key === 'hq') {
                             comparison = a.hq.localeCompare(b.hq);
                           } else if (key === 'hireDate') {
@@ -1364,20 +1434,88 @@ export const Dashboard = ({ token }: DashboardProps) => {
                           );
                         }
 
+                        if (activeTab === 'probation') {
+                          const probationVal = getProbationStatus(emp);
+                          const probationEndDate = calculateProbationEndDate(emp.hireDate, probationVal);
+                          const remainingDays = getProbationRemainingDays(emp.hireDate);
+                          const birthDateStr = parseBirthDateFromResidentNumber(emp.residentNumber);
+
+                          return (
+                            <tr key={`${emp.id}-${idx}`} className="border-b border-slate-100/80 even:bg-slate-50/40 hover:bg-amber-50/30 transition-colors">
+                              <td className="sticky left-0 z-10 bg-white px-3 py-3.5 sm:px-4 font-bold text-slate-900 min-w-[96px] text-[13px] sm:text-sm whitespace-nowrap">
+                                {emp.name}
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap tabular-nums min-w-[105px]">
+                                {birthDateStr}
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap min-w-[110px]">
+                                {formatTeamName(emp.team)}
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap min-w-[90px]">
+                                {formatRankName(emp.rank)}
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 font-semibold text-[13px] sm:text-sm whitespace-nowrap tabular-nums min-w-[105px]">
+                                {emp.hireDate}
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-amber-700 font-semibold text-[13px] sm:text-sm whitespace-nowrap tabular-nums min-w-[105px]">
+                                {probationEndDate || '-'}
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-center whitespace-nowrap min-w-[90px]">
+                                {remainingDays !== null ? (
+                                  <span className={cn(
+                                    "inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold border tabular-nums",
+                                    remainingDays <= 14
+                                      ? "bg-rose-50 text-rose-700 border-rose-200"
+                                      : remainingDays <= 30
+                                        ? "bg-amber-50 text-amber-700 border-amber-200"
+                                        : "bg-blue-50 text-blue-700 border-blue-200"
+                                  )}>
+                                    {remainingDays === 0 ? 'D-Day' : remainingDays > 0 ? `D-${remainingDays}` : `D+${Math.abs(remainingDays)}`}
+                                  </span>
+                                ) : '-'}
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-center whitespace-nowrap min-w-[110px]">
+                                <select
+                                  className="border rounded px-2 py-1 text-xs font-semibold focus:bg-white outline-none cursor-pointer bg-amber-50 text-amber-700 border-amber-200"
+                                  value={probationVal}
+                                  onChange={(e) => handleProbationStatusChange(emp, e.target.value as any)}
+                                >
+                                  <option value="수습">수습</option>
+                                  <option value="수습종료">수습종료</option>
+                                  <option value="수습없음">수습없음</option>
+                                </select>
+                              </td>
+                              <td className="px-3 py-3.5 sm:px-4 text-right text-xs sm:text-sm whitespace-nowrap min-w-[72px]">
+                                <button
+                                  onClick={() => handleProbationStatusChange(emp, '수습종료')}
+                                  className="text-xs text-emerald-600 hover:text-emerald-700 font-semibold hover:underline cursor-pointer"
+                                >
+                                  종료처리
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        const birthDateStr = parseBirthDateFromResidentNumber(emp.residentNumber);
+
                         return (
                           <tr 
                             key={`${emp.id}-${idx}`} 
-                            className={`border-b border-slate-50 transition-colors group ${
+                            className={`border-b border-slate-100/80 transition-colors group ${
                               isPromoted 
                                 ? "bg-blue-50/30 hover:bg-blue-50/50" 
-                                : "hover:bg-slate-50/50"
+                                : "even:bg-slate-50/40 hover:bg-blue-50/20"
                             }`}
                           >
-                            <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 font-bold text-slate-900 min-w-[70px] text-xs sm:text-sm whitespace-nowrap">
+                            <td className={cn(
+                              "sticky left-0 z-10 px-3 py-3.5 sm:px-4 font-bold text-slate-900 min-w-[100px] text-[13px] sm:text-sm whitespace-nowrap",
+                              isPromoted ? "bg-blue-50/40" : "bg-white group-hover:bg-blue-50/20"
+                            )}>
                               <div className="flex items-center gap-1.5 whitespace-nowrap">
                                 {editingId === emp.id ? (
                                   <input 
-                                    className="border border-slate-200 rounded px-1.5 py-0.5 w-16 sm:w-24 outline-blue-500 focus:bg-white text-xs sm:text-sm"
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 w-20 sm:w-24 outline-blue-500 focus:bg-white text-[13px] sm:text-sm"
                                     value={editValues.name || emp.name}
                                     onChange={(e) => setEditValues({ ...editValues, name: e.target.value })}
                                   />
@@ -1385,7 +1523,7 @@ export const Dashboard = ({ token }: DashboardProps) => {
                                   <>
                                     <span>{emp.name}</span>
                                     {isPromoted && (
-                                      <span className="hidden sm:inline-flex items-center justify-center bg-blue-50 text-blue-700 border-blue-100 text-xs px-1.5 py-0.5 rounded-full font-bold shrink-0">
+                                      <span className="inline-flex items-center justify-center bg-blue-50 text-blue-700 border border-blue-100 text-[11px] px-1.5 py-0.5 rounded-full font-bold shrink-0">
                                         ★ 대상
                                       </span>
                                     )}
@@ -1393,46 +1531,50 @@ export const Dashboard = ({ token }: DashboardProps) => {
                                 )}
                               </div>
                             </td>
-                            <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm hidden md:table-cell whitespace-nowrap">
+                            {activeTab === 'status' && (
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap tabular-nums min-w-[105px]">
+                                {birthDateStr}
+                              </td>
+                            )}
+                            {activeTab !== 'status' && (
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-500 text-[13px] sm:text-sm hidden md:table-cell whitespace-nowrap">
+                                {editingId === emp.id ? (
+                                  <input 
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-[13px] sm:text-sm"
+                                    value={editValues.hq || emp.hq}
+                                    onChange={(e) => setEditValues({ ...editValues, hq: e.target.value })}
+                                  />
+                                ) : emp.hq}
+                              </td>
+                            )}
+                            <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap min-w-[110px]">
                               {editingId === emp.id ? (
                                 <input 
-                                  className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm"
-                                  value={editValues.hq || emp.hq}
-                                  onChange={(e) => setEditValues({ ...editValues, hq: e.target.value })}
-                                />
-                              ) : emp.hq}
-                            </td>
-                            <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm whitespace-nowrap">
-                              {editingId === emp.id ? (
-                                <input 
-                                  className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm"
+                                  className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-[13px] sm:text-sm"
                                   value={editValues.team || emp.team}
                                   onChange={(e) => setEditValues({ ...editValues, team: e.target.value })}
                                 />
                               ) : formatTeamName(emp.team)}
                             </td>
-                            <td className={cn(
-                              "px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm whitespace-nowrap",
-                              activeTab === 'status' ? "hidden sm:table-cell" : "table-cell"
-                            )}>
+                            <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap min-w-[90px]">
                               {editingId === emp.id ? (
                                 <input 
-                                  className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 w-16 sm:w-24 focus:bg-white text-xs sm:text-sm"
+                                  className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 w-20 sm:w-24 focus:bg-white text-[13px] sm:text-sm"
                                   value={editValues.rank || emp.rank}
                                   onChange={(e) => setEditValues({ ...editValues, rank: e.target.value })}
                                 />
                               ) : formatRankName(emp.rank)}
                             </td>
                             {activeTab === 'status' && statusViewMode !== 'tenure-hiring' && (
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 font-semibold text-xs sm:text-sm whitespace-nowrap">
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 font-semibold text-[13px] sm:text-sm whitespace-nowrap tabular-nums min-w-[72px]">
                                 {formatTenureYear(emp.yearsInRank)}
                               </td>
                             )}
                             {activeTab === 'status' && (
-                              <td className="hidden sm:table-cell px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm font-semibold whitespace-nowrap">
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm font-semibold whitespace-nowrap min-w-[76px]">
                                 {editingId === emp.id ? (
                                   <select
-                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 text-xs sm:text-sm font-semibold focus:bg-white"
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 text-[13px] sm:text-sm font-semibold focus:bg-white"
                                     value={editValues.employmentType || emp.employmentType}
                                     onChange={(e) => setEditValues({ ...editValues, employmentType: e.target.value as any })}
                                   >
@@ -1445,41 +1587,16 @@ export const Dashboard = ({ token }: DashboardProps) => {
                                 )}
                               </td>
                             )}
-                            <td className="hidden sm:table-cell px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 font-semibold text-xs sm:text-sm whitespace-nowrap">
+                            <td className="px-3 py-3.5 sm:px-4 text-slate-600 font-semibold text-[13px] sm:text-sm whitespace-nowrap tabular-nums min-w-[105px]">
                               {emp.hireDate}
                             </td>
                             {activeTab === 'status' && statusViewMode !== 'hr' && (
-                              <td className="hidden sm:table-cell px-2.5 py-3 sm:px-4 sm:py-3.5 text-blue-600 font-semibold text-xs sm:text-sm whitespace-nowrap">
+                              <td className="px-3 py-3.5 sm:px-4 text-blue-600 font-semibold text-[13px] sm:text-sm whitespace-nowrap tabular-nums min-w-[96px]">
                                 {formatDuration(emp.duration) || '-'}
                               </td>
                             )}
-                            {activeTab === 'status' && statusViewMode !== 'hr' && (
-                              <td className="hidden sm:table-cell px-2.5 py-3 sm:px-4 sm:py-3.5 text-center text-xs sm:text-sm whitespace-nowrap">
-                                <div className="flex flex-col items-center gap-0.5 whitespace-nowrap">
-                                  <select
-                                    className={cn(
-                                      "border rounded px-1.5 py-0.5 text-xs font-semibold focus:bg-white outline-none cursor-pointer",
-                                      probationVal === '수습' && "bg-amber-50 text-amber-700 border-amber-200",
-                                      probationVal === '수습종료' && "bg-emerald-50 text-emerald-700 border-emerald-200",
-                                      probationVal === '수습없음' && "bg-slate-100 text-slate-600 border-slate-300"
-                                    )}
-                                    value={probationVal}
-                                    onChange={(e) => handleProbationStatusChange(emp, e.target.value as any)}
-                                  >
-                                    <option value="수습">수습</option>
-                                    <option value="수습종료">수습종료</option>
-                                    <option value="수습없음">수습없음</option>
-                                  </select>
-                                  {probationEndDate && probationEndDate !== '-' && (
-                                    <span className="text-[10px] text-slate-400 font-mono">
-                                      만료: {probationEndDate}
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                            )}
                             {activeTab === 'status' && statusViewMode !== 'tenure-hiring' && (
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-center text-xs sm:text-sm whitespace-nowrap">
+                              <td className="px-3 py-3.5 sm:px-4 text-center text-[13px] sm:text-sm whitespace-nowrap min-w-[96px]">
                                 {editingId === emp.id ? (
                                   <select
                                     className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 text-xs sm:text-sm font-semibold focus:bg-white cursor-pointer"
@@ -1512,14 +1629,11 @@ export const Dashboard = ({ token }: DashboardProps) => {
                               </td>
                             )}
                             {activeTab === 'expected-leaver' && (
-                              <td className="hidden sm:table-cell px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 font-semibold text-xs sm:text-sm whitespace-nowrap">
+                              <td className="hidden sm:table-cell px-3 py-3.5 sm:px-4 text-slate-500 font-semibold text-[13px] sm:text-sm whitespace-nowrap tabular-nums">
                                 {emp.resignationDate || '-'}
                               </td>
                             )}
-                            <td className={cn(
-                              "px-2.5 py-3 sm:px-4 sm:py-3.5 text-center text-xs sm:text-sm whitespace-nowrap",
-                              activeTab === 'status' ? "hidden sm:table-cell" : "table-cell"
-                            )}>
+                            <td className="px-3 py-3.5 sm:px-4 text-center text-[13px] sm:text-sm whitespace-nowrap min-w-[80px]">
                               {editingId === emp.id ? (
                                 <select
                                   className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 text-xs sm:text-sm font-semibold focus:bg-white"

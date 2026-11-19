@@ -162,6 +162,64 @@ const calculateDuration = (hireDateStr: string, resignationDateStr?: string, sta
   return `${yyyy}년 ${mm}개월`;
 };
 
+const normalizeDateKey = (dateStr: string): string => {
+  return dateStr.trim().replace(/[.\-]/g, '/');
+};
+
+const getYearsInRankMap = async (): Promise<Map<string, string>> => {
+  const yearsMap = new Map<string, string>();
+  const sheetName = encodeURIComponent('승진연한 확인');
+
+  try {
+    const targetUrl = `https://docs.google.com/spreadsheets/d/${SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet=${sheetName}&t=${Date.now()}`;
+    const res = await fetch(targetUrl);
+    if (!res.ok) throw new Error(`HTTP error fetching promotion tenure sheet: ${res.status}`);
+
+    const text = await res.text();
+    const lines = text.split(/\r?\n/);
+    if (lines.length <= 1) return yearsMap;
+
+    const header = parseCSVLine(lines[0]);
+    const nameIdx = header.findIndex(h => h.includes('이름'));
+    const hireDateIdx = header.findIndex(h => h.includes('입사일'));
+
+    const currentShortYear = String(new Date().getFullYear()).slice(-2);
+    let yearColIdx = header.findIndex(h => h.includes(`${currentShortYear}년연차`));
+    if (yearColIdx === -1) {
+      yearColIdx = header.findIndex(h => /^\d{2}년연차$/.test(h.trim()));
+    }
+
+    const resolvedNameIdx = nameIdx !== -1 ? nameIdx : 0;
+    const resolvedHireDateIdx = hireDateIdx !== -1 ? hireDateIdx : 1;
+    const resolvedYearColIdx = yearColIdx !== -1 ? yearColIdx : 2;
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+
+      const row = parseCSVLine(line);
+      if (row.length <= Math.max(resolvedNameIdx, resolvedHireDateIdx, resolvedYearColIdx)) continue;
+
+      const name = (row[resolvedNameIdx] || '').trim();
+      const hireDate = normalizeDateKey(row[resolvedHireDateIdx] || '');
+      const yearVal = (row[resolvedYearColIdx] || '').trim();
+
+      if (name && yearVal) {
+        if (hireDate) {
+          yearsMap.set(`${name}|${hireDate}`, yearVal);
+        }
+        if (!yearsMap.has(name)) {
+          yearsMap.set(name, yearVal);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Failed to fetch and parse 승진연한 확인 sheet from Google CSV:', err);
+  }
+
+  return yearsMap;
+};
+
 const getLeaveUsageMap = async (): Promise<Map<string, number>> => {
   const leaveUsageMap = new Map<string, number>();
   const LEAVE_SHEET_ID = '1fsypp6-z5wZ73GhzVNu8FE8EtmVYgv7LVuRzHIaSUUA';
@@ -290,7 +348,14 @@ const syncGoogleSheetsToSupabase = async (): Promise<Employee[]> => {
       console.warn('Failed to load local storage for merge:', err);
     }
 
-    const leaveUsageMap = await getLeaveUsageMap();
+    const [leaveUsageMap, yearsInRankMap] = await Promise.all([
+      getLeaveUsageMap(),
+      getYearsInRankMap(),
+    ]);
+
+    const header = parseCSVLine(lines[0]);
+    const residentIdx = header.findIndex(h => h.includes('주민') || h.includes('생년'));
+    const empTypeIdx = header.findIndex(h => h.includes('고용형태') || h.includes('근무형태') || h === '형태');
 
     const employeesToUpsert: any[] = [];
     const employeesList: Employee[] = [];
@@ -303,9 +368,19 @@ const syncGoogleSheetsToSupabase = async (): Promise<Employee[]> => {
       if (row.length < 8) continue;
       
       const id = row[0] || `EMP-${i}`;
+      const nameVal = (row[1] || '').trim();
+      const hireDateVal = (row[5] || '').trim();
       const genderVal = (row[9] || '남').trim();
-      const empTypeVal = (row[14] || '상용직').trim();
-      const yearsInRankVal = (row[15] || '').trim();
+      const empTypeVal = (empTypeIdx !== -1 ? (row[empTypeIdx] || '상용직') : (row[14] || '상용직')).trim();
+      const residentNumberVal = residentIdx !== -1
+        ? (row[residentIdx] || '').trim()
+        : (/^\d{6}/.test((row[14] || '').trim()) ? (row[14] || '').trim() : '');
+      const sheetYearsInRank = (row[15] || '').trim();
+      const normalizedHireDate = normalizeDateKey(hireDateVal);
+      const yearsInRankVal =
+        yearsInRankMap.get(`${nameVal}|${normalizedHireDate}`) ||
+        yearsInRankMap.get(nameVal) ||
+        sheetYearsInRank;
 
       const existing = existingMap.get(id);
       const remarksType = existing ? existing.remarks_type : '선택 없음';
@@ -363,7 +438,7 @@ const syncGoogleSheetsToSupabase = async (): Promise<Employee[]> => {
         totalLeave: totalLeave,
         usedLeave: usedLeave,
         remainingLeave: totalLeave - usedLeave,
-        residentNumber: row[14] || '',
+        residentNumber: residentNumberVal || (existing?.resident_number && /^\d{6}/.test(existing.resident_number) ? existing.resident_number : ''),
         employmentType: employmentType,
         yearsInRank: yearsInRankVal,
         remarksType: remarksType,

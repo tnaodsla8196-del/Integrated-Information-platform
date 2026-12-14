@@ -1,4 +1,4 @@
-import { Employee, EmploymentStatus, EmploymentType } from '../types';
+import { Employee, EmploymentStatus, EmploymentType, LeaveRecord } from '../types';
 import { supabase } from '../lib/supabaseClient';
 
 const SPREADSHEET_ID = '1kHoQPjudplszOtD39wnZHMHGAaEghTNkVuqNjNQf37o';
@@ -94,22 +94,35 @@ const LEAVE_GENERATED_2025: Record<string, number> = {
   'NF251003': 14,    // 김지우: 15 - 1 = 14 (기존 9 -> 14 정정)
 };
 
-const calculateGeneratedLeave = (hireDateStr: string, sheetTotalLeave: number, empId?: string): number => {
+export const calculateGeneratedLeave = (
+  hireDateStr: string,
+  sheetTotalLeave: number,
+  empId?: string,
+  resignationDateStr?: string,
+  status?: string
+): number => {
   if (!hireDateStr) return sheetTotalLeave;
   
   const normalizedDateStr = hireDateStr.replace(/\./g, '/');
   const hireDate = new Date(normalizedDateStr);
   if (isNaN(hireDate.getTime())) return sheetTotalLeave;
 
-  const today = new Date();
+  let referenceDate = new Date();
+  if (status === '퇴직' && resignationDateStr) {
+    const resignDate = new Date(resignationDateStr.replace(/\./g, '/'));
+    if (!isNaN(resignDate.getTime()) && resignDate < referenceDate) {
+      referenceDate = resignDate;
+    }
+  }
+
   const hireYear = hireDate.getFullYear();
 
-  const diffYears = today.getFullYear() - hireDate.getFullYear();
-  const diffMonths = diffYears * 12 + today.getMonth() - hireDate.getMonth();
-  const dayAdjust = today.getDate() < hireDate.getDate() ? -1 : 0;
+  const diffYears = referenceDate.getFullYear() - hireDate.getFullYear();
+  const diffMonths = diffYears * 12 + referenceDate.getMonth() - hireDate.getMonth();
+  const dayAdjust = referenceDate.getDate() < hireDate.getDate() ? -1 : 0;
   const completedMonths = Math.max(0, diffMonths + dayAdjust);
 
-  // 1. 2026년도 입사자: 1개월 만근 시마다 +1일 (최대 11일)
+  // 1. 2026년도 입사자: 1개월 만근 시마다 +1일 (최대 11일, 퇴직자는 퇴사일 기준 산정)
   if (hireYear === 2026) {
     return Math.min(11, completedMonths);
   }
@@ -220,9 +233,31 @@ const getYearsInRankMap = async (): Promise<Map<string, string>> => {
   return yearsMap;
 };
 
-const getLeaveUsageMap = async (): Promise<Map<string, number>> => {
+export interface LeaveSyncMeta {
+  latestDate: string;
+  totalApprovedRecords: number;
+}
+
+let cachedLeaveMeta: LeaveSyncMeta = {
+  latestDate: '',
+  totalApprovedRecords: 0,
+};
+
+export const getLeaveSyncMeta = (): LeaveSyncMeta => cachedLeaveMeta;
+
+interface LeaveDataResult {
+  leaveUsageMap: Map<string, number>;
+  leaveRecordsMap: Map<string, LeaveRecord[]>;
+  latestDate: string;
+  totalApprovedRecords: number;
+}
+
+const getLeaveData = async (): Promise<LeaveDataResult> => {
   const leaveUsageMap = new Map<string, number>();
+  const leaveRecordsMap = new Map<string, LeaveRecord[]>();
   const LEAVE_SHEET_ID = '1fsypp6-z5wZ73GhzVNu8FE8EtmVYgv7LVuRzHIaSUUA';
+  let latestDate = '';
+  let totalApprovedRecords = 0;
   
   try {
     const targetUrl = `https://docs.google.com/spreadsheets/d/${LEAVE_SHEET_ID}/export?format=csv&t=${Date.now()}`;
@@ -231,22 +266,26 @@ const getLeaveUsageMap = async (): Promise<Map<string, number>> => {
     
     const text = await res.text();
     const lines = text.split(/\r?\n/);
-    if (lines.length <= 1) return leaveUsageMap;
+    if (lines.length <= 1) return { leaveUsageMap, leaveRecordsMap, latestDate, totalApprovedRecords };
 
     // 동적으로 헤더 컬럼 인덱스 탐색 (시트 열 순서 변경에 안전하게 대응)
     const header = parseCSVLine(lines[0]);
+    let periodIdx = header.findIndex(h => h.includes('기간'));
     let useDaysIdx = header.findIndex(h => h.includes('사용일수'));
     let sapIdIdx = header.findIndex(h => h.includes('사번'));
     let categoryIdx = header.findIndex(h => h.includes('근태항목'));
     let typeIdx = header.findIndex(h => h.includes('근태구분'));
     let statusIdx = header.findIndex(h => h.includes('상태'));
+    let detailIdx = header.findIndex(h => h.includes('신청내역'));
+    let memoIdx = header.findIndex(h => h.includes('비고'));
 
     // 탐색 실패 시 기본 인덱스 폴백
-    if (useDaysIdx === -1) useDaysIdx = 4;
-    if (sapIdIdx === -1) sapIdIdx = 8;
-    if (categoryIdx === -1) categoryIdx = 9;
-    if (typeIdx === -1) typeIdx = 10;
-    if (statusIdx === -1) statusIdx = 11;
+    if (periodIdx === -1) periodIdx = 2;
+    if (useDaysIdx === -1) useDaysIdx = 5;
+    if (sapIdIdx === -1) sapIdIdx = 9;
+    if (categoryIdx === -1) categoryIdx = 10;
+    if (typeIdx === -1) typeIdx = 11;
+    if (statusIdx === -1) statusIdx = 12;
 
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i].trim();
@@ -255,11 +294,22 @@ const getLeaveUsageMap = async (): Promise<Map<string, number>> => {
       const row = parseCSVLine(line);
       if (row.length <= Math.max(useDaysIdx, sapIdIdx, categoryIdx, typeIdx, statusIdx)) continue;
 
+      const period = (row[periodIdx] || '').trim();
       const useDaysStr = row[useDaysIdx];
       const sapId = (row[sapIdIdx] || '').trim().toLowerCase();
       const category = (row[categoryIdx] || '').trim();
       const type = (row[typeIdx] || '').trim();
       const status = (row[statusIdx] || '').trim();
+      const detail = detailIdx !== -1 ? (row[detailIdx] || '').trim() : '';
+      const memo = memoIdx !== -1 ? (row[memoIdx] || '').trim() : '';
+
+      const dateMatch = period.match(/(\d{4}-\d{2}-\d{2})(?:\s*~\s*(\d{4}-\d{2}-\d{2}))?/);
+      const startDate = dateMatch ? dateMatch[1] : '';
+      const endDate = dateMatch ? (dateMatch[2] || dateMatch[1]) : '';
+
+      if (startDate && (!latestDate || startDate > latestDate)) {
+        latestDate = startDate;
+      }
 
       if (
         sapId &&
@@ -269,29 +319,65 @@ const getLeaveUsageMap = async (): Promise<Map<string, number>> => {
       ) {
         const useDays = parseFloat(useDaysStr);
         if (!isNaN(useDays)) {
+          totalApprovedRecords += 1;
           const currentSum = leaveUsageMap.get(sapId) || 0;
-          leaveUsageMap.set(sapId, currentSum + useDays);
+          leaveUsageMap.set(sapId, Number((currentSum + useDays).toFixed(2)));
+
+          const existingRecords = leaveRecordsMap.get(sapId) || [];
+          existingRecords.push({
+            period: period || startDate,
+            startDate,
+            endDate,
+            days: useDays,
+            category,
+            type,
+            status,
+            reason: memo || detail || '',
+          });
+          leaveRecordsMap.set(sapId, existingRecords);
         }
       }
+    }
+
+    // 최신순 정렬
+    for (const [key, records] of leaveRecordsMap.entries()) {
+      records.sort((a, b) => b.startDate.localeCompare(a.startDate));
+      leaveRecordsMap.set(key, records);
+    }
+
+    cachedLeaveMeta = { latestDate, totalApprovedRecords };
+    try {
+      localStorage.setItem('hr_leave_meta', JSON.stringify(cachedLeaveMeta));
+    } catch {
+      // ignore storage errors
     }
   } catch (err) {
     console.error('Failed to fetch and parse attendance sheet from Google CSV:', err);
   }
-  return leaveUsageMap;
+  return { leaveUsageMap, leaveRecordsMap, latestDate, totalApprovedRecords };
 };
 
 const mergeLeaveUsage = async (employees: Employee[]): Promise<Employee[]> => {
-  const leaveUsageMap = await getLeaveUsageMap();
+  const { leaveUsageMap, leaveRecordsMap } = await getLeaveData();
   return employees.map(emp => {
     // 사번 대소문자 미스매칭 매핑 보강
-    const realUsedLeave = leaveUsageMap.get(emp.id?.toLowerCase()) || 0;
-    const calculatedTotal = calculateGeneratedLeave(emp.hireDate, emp.totalLeave, emp.id);
-    const remainingLeave = calculatedTotal - realUsedLeave;
+    const key = emp.id?.toLowerCase() || '';
+    const realUsedLeave = leaveUsageMap.get(key) || 0;
+    const leaveRecords = leaveRecordsMap.get(key) || [];
+    const calculatedTotal = calculateGeneratedLeave(
+      emp.hireDate,
+      emp.totalLeave || 0,
+      emp.id,
+      emp.resignationDate,
+      emp.status
+    );
+    const remainingLeave = Number((calculatedTotal - realUsedLeave).toFixed(2));
     return {
       ...emp,
       totalLeave: calculatedTotal,
       usedLeave: realUsedLeave,
-      remainingLeave: remainingLeave
+      remainingLeave: remainingLeave,
+      leaveRecords,
     };
   });
 };
@@ -348,10 +434,11 @@ const syncGoogleSheetsToSupabase = async (): Promise<Employee[]> => {
       console.warn('Failed to load local storage for merge:', err);
     }
 
-    const [leaveUsageMap, yearsInRankMap] = await Promise.all([
-      getLeaveUsageMap(),
+    const [leaveData, yearsInRankMap] = await Promise.all([
+      getLeaveData(),
       getYearsInRankMap(),
     ]);
+    const { leaveUsageMap, leaveRecordsMap } = leaveData;
 
     const header = parseCSVLine(lines[0]);
     const residentIdx = header.findIndex(h => h.includes('주민') || h.includes('생년'));
@@ -421,8 +508,9 @@ const syncGoogleSheetsToSupabase = async (): Promise<Employee[]> => {
       }
       
       const usedLeave = leaveUsageMap.get(id.toLowerCase()) || 0;
+      const leaveRecords = leaveRecordsMap.get(id.toLowerCase()) || [];
       const sheetTotalLeave = isNaN(parseFloat(row[10])) ? 0 : parseFloat(row[10]);
-      const totalLeave = calculateGeneratedLeave(row[5] || '', sheetTotalLeave, id);
+      const totalLeave = calculateGeneratedLeave(row[5] || '', sheetTotalLeave, id, resignationDateStr, status);
 
       const baseEmployee: Employee = {
         id: id,
@@ -437,7 +525,8 @@ const syncGoogleSheetsToSupabase = async (): Promise<Employee[]> => {
         gender: (genderVal === '여' ? '여' : '남') as any,
         totalLeave: totalLeave,
         usedLeave: usedLeave,
-        remainingLeave: totalLeave - usedLeave,
+        remainingLeave: Number((totalLeave - usedLeave).toFixed(2)),
+        leaveRecords,
         residentNumber: residentNumberVal || (existing?.resident_number && /^\d{6}/.test(existing.resident_number) ? existing.resident_number : ''),
         employmentType: employmentType,
         yearsInRank: yearsInRankVal,
@@ -485,9 +574,8 @@ export const fetchEmployeesFromSheets = async (
     console.warn('Supabase credentials not set. Fetching directly from Google Sheets with localStorage fallback.');
     try {
       const list = await syncGoogleSheetsToSupabase();
-      const mergedList = await mergeLeaveUsage(list);
-      localStorage.setItem('hr_employees', JSON.stringify(mergedList));
-      return mergedList;
+      localStorage.setItem('hr_employees', JSON.stringify(list));
+      return list;
     } catch (error) {
       console.error('Failed direct Sheets fetch fallback:', error);
       const local = localStorage.getItem('hr_employees');
@@ -498,9 +586,8 @@ export const fetchEmployeesFromSheets = async (
 
   try {
     const list = await syncGoogleSheetsToSupabase();
-    const mergedList = await mergeLeaveUsage(list);
-    localStorage.setItem('hr_employees', JSON.stringify(mergedList));
-    return mergedList;
+    localStorage.setItem('hr_employees', JSON.stringify(list));
+    return list;
   } catch (error) {
     console.error('Error auto-syncing from Sheets, falling back to cached Supabase data:', error);
     try {

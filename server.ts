@@ -42,6 +42,27 @@ async function startServer() {
     }
   });
 
+  // Google Sheet Monthly Roster Sheet Proxy
+  app.get("/api/monthly-roster", async (req, res) => {
+    try {
+      const spreadsheetId = '1kHoQPjudplszOtD39wnZHMHGAaEghTNkVuqNjNQf37o';
+      const sheetName = typeof req.query.sheet === 'string' && req.query.sheet.trim()
+        ? req.query.sheet.trim()
+        : '월별재직현황';
+      const targetUrl = `https://docs.google.com/spreadsheets/d/${spreadsheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
+      const response = await fetch(targetUrl);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch monthly roster sheet: ${response.statusText}`);
+      }
+      const csvText = await response.text();
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.send(csvText);
+    } catch (error: any) {
+      console.error('Error proxying monthly roster sheet:', error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({

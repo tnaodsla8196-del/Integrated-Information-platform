@@ -890,3 +890,179 @@ export const YearlyMonthlyFlowChart = ({
   );
 };
 
+
+export const LeaveMonthlyUsageChart = ({
+  data,
+  year = new Date().getFullYear(),
+}: { data: Employee[]; year?: number }) => {
+  const monthlyTotals = Array.from({ length: 12 }, (_, idx) => ({
+    month: `${idx + 1}월`,
+    days: 0,
+    count: 0,
+  }));
+
+  const yearPrefix = `${year}-`;
+  data.forEach((emp) => {
+    (emp.leaveRecords || []).forEach((rec) => {
+      if (rec.startDate && rec.startDate.startsWith(yearPrefix)) {
+        const m = parseInt(rec.startDate.slice(5, 7), 10);
+        if (m >= 1 && m <= 12) {
+          monthlyTotals[m - 1].days = Number((monthlyTotals[m - 1].days + rec.days).toFixed(1));
+          monthlyTotals[m - 1].count += 1;
+        }
+      }
+    });
+  });
+
+  const maxDays = Math.max(...monthlyTotals.map((m) => m.days), 1);
+
+  return (
+    <div className="h-[260px] w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <BarChart data={monthlyTotals} margin={{ top: 22, right: 12, left: -16, bottom: 4 }}>
+          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F1F5F9" />
+          <XAxis
+            dataKey="month"
+            axisLine={false}
+            tickLine={false}
+            tick={{ fontSize: 11, fill: '#64748B', fontWeight: 500 }}
+            interval={0}
+          />
+          <YAxis
+            axisLine={false}
+            tickLine={false}
+            tick={{ fontSize: 10, fill: '#94A3B8' }}
+          />
+          <Tooltip
+            cursor={{ fill: '#F8FAFC' }}
+            content={({ active, payload }) => {
+              if (active && payload && payload.length) {
+                const item = payload[0].payload as { month: string; days: number; count: number };
+                return (
+                  <div className="bg-white p-3 rounded-xl shadow-lg border border-slate-100 text-xs space-y-1">
+                    <p className="font-bold text-slate-800">{year}년 {item.month}</p>
+                    <p className="font-bold text-blue-600">
+                      사용 일수: <span className="text-slate-900">{item.days}일</span>
+                    </p>
+                    <p className="text-[11px] text-slate-500">결재 건수: {item.count}건</p>
+                  </div>
+                );
+              }
+              return null;
+            }}
+          />
+          <Bar dataKey="days" radius={[6, 6, 0, 0]} barSize={22}>
+            <LabelList
+              dataKey="days"
+              position="top"
+              formatter={(val: number) => (val > 0 ? `${val}` : '')}
+              style={{ fontSize: 10, fontWeight: 700, fill: '#334155' }}
+              offset={5}
+            />
+            {monthlyTotals.map((entry, idx) => (
+              <Cell
+                key={`leave-m-${idx}`}
+                fill={entry.days >= maxDays * 0.85 ? '#2563EB' : '#60A5FA'}
+              />
+            ))}
+          </Bar>
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  );
+};
+
+export const TeamLeaveUsageChart = ({ data }: { data: Employee[] }) => {
+  const teamMap = new Map<string, { total: number; used: number; headcount: number }>();
+
+  data.forEach((emp) => {
+    const team = (emp.team || '미지정').trim();
+    const prev = teamMap.get(team) || { total: 0, used: 0, headcount: 0 };
+    teamMap.set(team, {
+      total: prev.total + (emp.totalLeave || 0),
+      used: prev.used + (emp.usedLeave || 0),
+      headcount: prev.headcount + 1,
+    });
+  });
+
+  const chartData = Array.from(teamMap.entries())
+    .map(([team, stats]) => {
+      const rate = stats.total > 0 ? Math.round((stats.used / stats.total) * 100) : 0;
+      const shortTeam = team.length > 10 ? `${team.slice(0, 10)}…` : team;
+      return {
+        team,
+        shortTeam,
+        rate,
+        used: Number(stats.used.toFixed(1)),
+        total: Number(stats.total.toFixed(1)),
+        headcount: stats.headcount,
+      };
+    })
+    .filter((d) => d.total > 0)
+    .sort((a, b) => b.rate - a.rate);
+
+  const chartHeight = Math.max(260, chartData.length * 28);
+
+  return (
+    <div className="w-full overflow-y-auto max-h-[300px] pr-1">
+      <div style={{ height: `${chartHeight}px`, width: '100%' }}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={chartData} layout="vertical" margin={{ top: 4, right: 42, left: 8, bottom: 4 }}>
+            <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#F1F5F9" />
+            <XAxis
+              type="number"
+              domain={[0, 110]}
+              axisLine={false}
+              tickLine={false}
+              tick={{ fontSize: 10, fill: '#94A3B8' }}
+              tickFormatter={(v) => `${v}%`}
+            />
+            <YAxis
+              type="category"
+              dataKey="shortTeam"
+              width={92}
+              axisLine={false}
+              tickLine={false}
+              tick={{ fontSize: 11, fill: '#475569', fontWeight: 500 }}
+            />
+            <Tooltip
+              cursor={{ fill: '#F8FAFC' }}
+              content={({ active, payload }) => {
+                if (active && payload && payload.length) {
+                  const item = payload[0].payload;
+                  return (
+                    <div className="bg-white p-3 rounded-xl shadow-lg border border-slate-100 text-xs space-y-1">
+                      <p className="font-bold text-slate-800">{item.team} ({item.headcount}명)</p>
+                      <p className="font-bold text-blue-600">
+                        평균 소진율: <span className="text-slate-900">{item.rate}%</span>
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        사용 {item.used}일 / 발생 {item.total}일
+                      </p>
+                    </div>
+                  );
+                }
+                return null;
+              }}
+            />
+            <Bar dataKey="rate" radius={[0, 5, 5, 0]} barSize={16}>
+              <LabelList
+                dataKey="rate"
+                position="right"
+                formatter={(val: number) => `${val}%`}
+                style={{ fontSize: 10, fontWeight: 700, fill: '#334155' }}
+                offset={6}
+              />
+              {chartData.map((entry, idx) => (
+                <Cell
+                  key={`team-rate-${idx}`}
+                  fill={entry.rate >= 90 ? '#10B981' : entry.rate >= 60 ? '#3B82F6' : '#F59E0B'}
+                />
+              ))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  );
+};

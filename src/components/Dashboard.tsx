@@ -1,14 +1,22 @@
 // Refreshed build: 2026-06-15 Filter out retired employees from dashboard and sync metrics
 import { 
   Users, Target, UserMinus, UserPlus, Clock, Calendar, Clipboard,
-  TrendingUp, RefreshCcw, ChevronRight, Loader2, Save, Search, Download, BarChart3, CheckSquare, Square
+  TrendingUp, RefreshCcw, ChevronRight, Loader2, Save, Search, Download, BarChart3, CheckSquare, Square,
+  AlertTriangle, FileText, X
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { StatCard, StatCardProps } from './StatCard';
-import { OrganizationChart, RankChart, OrganizationalTree, TenureDistributionChart, YearlyMonthlyFlowChart, FlowChartItem } from './Charts';
+import {
+  OrganizationChart, RankChart, OrganizationalTree, TenureDistributionChart,
+  YearlyMonthlyFlowChart, FlowChartItem, LeaveMonthlyUsageChart, TeamLeaveUsageChart
+} from './Charts';
+import { MonthlyHeadcountView } from './MonthlyHeadcountView';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useState, useEffect } from 'react';
-import { fetchEmployeesFromSheets, updateEmployeeInSheets, bulkUpdateEmployeesInSheets } from '../services/sheetsService';
+import {
+  fetchEmployeesFromSheets, updateEmployeeInSheets, bulkUpdateEmployeesInSheets,
+  calculateGeneratedLeave, getLeaveSyncMeta
+} from '../services/sheetsService';
 import { Employee, EmploymentStatus } from '../types';
 import { cn } from '../lib/utils';
 
@@ -19,6 +27,7 @@ interface DashboardProps {
 const TABS = [
   { id: 'dashboard', label: '대시보드', icon: Users },
   { id: 'status', label: '인력현황', icon: Users },
+  { id: 'monthly-headcount', label: '월별 재직현황', icon: Calendar },
   { id: 'probation', label: '수습현황', icon: Clock },
   { id: 'leaver', label: '입/퇴사자 현황', icon: UserMinus },
   { id: 'expected-leaver', label: '퇴사예정', icon: Clipboard },
@@ -210,54 +219,7 @@ const calculateLeaveByFiscalYear = (hireDateStr: string, today: Date = new Date(
   }
 };
 
-// 2025년 입사자별 2026년 부여 연차 (1년 미만 11일 + 2026년 회계연도 비례연차 - 2025년 기사용 연차)
-// 고범희(NF230702) 등 퇴직자는 구글 시트 원본 데이터 유지
-const LEAVE_GENERATED_2025: Record<string, number> = {
-  'NF250101': 17,    // 김종민: 26 - 9 = 17
-  'NF250102': 19.5,  // 민경기: 26 - 6.5 = 19.5
-  'NF250201': 15.5,  // 전지민: 25 - 9.5 = 15.5
-  'NF250303': 14,    // 조영도: 23 - 9 = 14
-  'NF250401': 16,    // 이재웅: 23 - 7 = 16
-  'NF250501': 14,    // 정경화: 21 - 7 = 14
-  'NT250501': 21,    // 박선후: 21 - 0 = 21
-  'NF250601': 19,    // 김성국: 20 - 1 = 19
-  'NF250602': 15,    // 장명훈: 20 - 5 = 15
-  'NF250701': 15.5,  // 박상율: 19 - 3.5 = 15.5
-  'NF250801': 14.5,  // 김성진: (11 - 2.5) + 6 = 14.5 (2025년 사용 2.5, 이월 1.5)
-  'NF251001': 13,    // 김선현: 15 - 2 = 13 (기존 9 -> 13 정정)
-  'NF251003': 14,    // 김지우: 15 - 1 = 14 (기존 9 -> 14 정정)
-};
-
-const calculateGeneratedLeave = (hireDateStr: string, sheetTotalLeave: number, today: Date = new Date(), empId?: string): number => {
-  if (!hireDateStr) return sheetTotalLeave;
-  
-  const normalizedDateStr = hireDateStr.replace(/\./g, '/');
-  const hireDate = new Date(normalizedDateStr);
-  if (isNaN(hireDate.getTime())) return sheetTotalLeave;
-
-  const hireYear = hireDate.getFullYear();
-
-  const diffYears = today.getFullYear() - hireDate.getFullYear();
-  const diffMonths = diffYears * 12 + today.getMonth() - hireDate.getMonth();
-  const dayAdjust = today.getDate() < hireDate.getDate() ? -1 : 0;
-  const completedMonths = Math.max(0, diffMonths + dayAdjust);
-
-  // 1. 2026년도 입사자: 1개월 만근 시마다 +1일 (최대 11일)
-  if (hireYear === 2026) {
-    return Math.min(11, completedMonths);
-  }
-
-  // 2. 2025년도 입사자: (1년 미만 11일 + 2026년 회계연도 비례연차) - 2025년 기사용 연차
-  if (hireYear === 2025 && empId) {
-    const customLeave = LEAVE_GENERATED_2025[empId.toUpperCase()];
-    if (customLeave !== undefined) {
-      return customLeave;
-    }
-  }
-
-  // 2024년도 및 그 전 입사자: 구글 시트 값 그대로 사용 (회계연도 비례정산 등 반영을 위함)
-  return sheetTotalLeave;
-};
+// calculateGeneratedLeave is imported from ../services/sheetsService (single source of truth)
 
 const isFutureDate = (dateStr?: string): boolean => {
   if (!dateStr) return false;
@@ -299,6 +261,10 @@ export const Dashboard = ({ token }: DashboardProps) => {
   const [statusViewMode, setStatusViewMode] = useState<'all' | 'hr' | 'tenure-hiring'>('all');
   const [showStatusTenureChart, setShowStatusTenureChart] = useState(false);
   const [attendanceStatusFilter, setAttendanceStatusFilter] = useState<'all' | 'active' | 'retired'>('active');
+  const [attendanceLeaveFilter, setAttendanceLeaveFilter] = useState<'all' | 'high-remaining' | 'overused'>('all');
+  const [attendanceTeamFilter, setAttendanceTeamFilter] = useState<string>('all');
+  const [showAttendanceCharts, setShowAttendanceCharts] = useState<boolean>(false);
+  const [selectedLeaveEmployee, setSelectedLeaveEmployee] = useState<Employee | null>(null);
   const [sortConfig, setSortConfig] = useState<{ key: string; direction: 'asc' | 'desc' } | null>(null);
 
   // 입/퇴사자 현황 탭 전용 상태
@@ -413,17 +379,17 @@ export const Dashboard = ({ token }: DashboardProps) => {
     }
   };
 
-  const activeCount = employees.filter(e => e.status !== '퇴직').length;
+  const activeEmployees = employees.filter(e => e.status !== '퇴직');
+  const activeCount = activeEmployees.length;
   const thisMonthHires = employees.filter(e => {
     const hireDate = new Date(e.hireDate);
     return hireDate.getMonth() === now.getMonth() && hireDate.getFullYear() === now.getFullYear();
   }).length;
   
-  const totalUsedLeave = employees.reduce((acc, e) => acc + (e.usedLeave || 0), 0);
-  const totalTotalLeave = employees.reduce((acc, e) => acc + (e.totalLeave || 0), 0);
+  const totalUsedLeave = activeEmployees.reduce((acc, e) => acc + (e.usedLeave || 0), 0);
+  const totalTotalLeave = activeEmployees.reduce((acc, e) => acc + (e.totalLeave || 0), 0);
   const leaveUsageRate = Math.round((totalUsedLeave / (totalTotalLeave || 1)) * 100);
 
-  const activeEmployees = employees.filter(e => e.status !== '퇴직');
   const totalTenureYears = activeEmployees.reduce((acc, e) => acc + getYearsOfService(e.hireDate), 0);
   const averageTenure = activeEmployees.length > 0 
     ? parseFloat((totalTenureYears / activeEmployees.length).toFixed(1)) 
@@ -463,14 +429,24 @@ export const Dashboard = ({ token }: DashboardProps) => {
     const index = employees.findIndex(e => e.id === id);
     if (index === -1) return;
 
-    const used = editValues.usedLeave ?? employees[index].usedLeave ?? 0;
-    const total = calculateGeneratedLeave(employees[index].hireDate, employees[index].totalLeave, new Date(), employees[index].id);
-    const remaining = total - used;
+    const currentEmp = employees[index];
+    const used = editValues.usedLeave !== undefined ? Number(editValues.usedLeave) : (currentEmp.usedLeave ?? 0);
+    const total = editValues.totalLeave !== undefined
+      ? Number(editValues.totalLeave)
+      : calculateGeneratedLeave(
+          editValues.hireDate ?? currentEmp.hireDate,
+          currentEmp.totalLeave ?? 0,
+          currentEmp.id,
+          editValues.resignationDate ?? currentEmp.resignationDate,
+          editValues.status ?? currentEmp.status
+        );
+    const remaining = Number((total - used).toFixed(2));
 
     const updatedEmployee = { 
-      ...employees[index], 
+      ...currentEmp, 
       ...editValues,
       totalLeave: total,
+      usedLeave: used,
       remainingLeave: remaining
     };
     
@@ -539,6 +515,10 @@ export const Dashboard = ({ token }: DashboardProps) => {
     if (activeTab === 'attendance') {
       if (attendanceStatusFilter === 'active' && e.status === '퇴직') return false;
       if (attendanceStatusFilter === 'retired' && e.status !== '퇴직') return false;
+      if (attendanceTeamFilter !== 'all' && e.team !== attendanceTeamFilter) return false;
+      const rem = e.remainingLeave ?? 0;
+      if (attendanceLeaveFilter === 'high-remaining' && rem < 5) return false;
+      if (attendanceLeaveFilter === 'overused' && rem > 0) return false;
     }
     
     // Search filter
@@ -988,6 +968,137 @@ export const Dashboard = ({ token }: DashboardProps) => {
               </>
             )}
 
+            {/* 근태/연차 상단 요약 카드 & 월별/팀별 차트 */}
+            {activeTab === 'attendance' && (() => {
+              const scopeList = attendanceStatusFilter === 'active'
+                ? activeEmployees
+                : attendanceStatusFilter === 'retired'
+                  ? employees.filter(e => e.status === '퇴직')
+                  : employees;
+              const scopeTotal = Number(scopeList.reduce((acc, e) => acc + (e.totalLeave || 0), 0).toFixed(1));
+              const scopeUsed = Number(scopeList.reduce((acc, e) => acc + (e.usedLeave || 0), 0).toFixed(1));
+              const scopeRemaining = Number((scopeTotal - scopeUsed).toFixed(1));
+              const scopeRate = scopeTotal > 0 ? Math.round((scopeUsed / scopeTotal) * 100) : 0;
+              const avgRemaining = scopeList.length > 0 ? (scopeRemaining / scopeList.length).toFixed(1) : '0.0';
+              const highRemainingCount = scopeList.filter(e => (e.remainingLeave ?? 0) >= 5).length;
+              const depletedOrOverusedCount = scopeList.filter(e => (e.remainingLeave ?? 0) <= 0).length;
+              const overusedCount = scopeList.filter(e => (e.remainingLeave ?? 0) < 0).length;
+
+              return (
+                <>
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                    <button
+                      onClick={() => setAttendanceLeaveFilter('all')}
+                      className={cn(
+                        "dashboard-card flex items-center justify-between text-left transition-all cursor-pointer",
+                        attendanceLeaveFilter === 'all'
+                          ? "ring-2 ring-blue-500/30 border-blue-300 bg-blue-50/20"
+                          : "hover:border-slate-300"
+                      )}
+                    >
+                      <div>
+                        <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">평균 연차 소진율</p>
+                        <h3 className="text-2xl font-bold text-blue-600 mt-1 tabular-nums">{scopeRate}%</h3>
+                        <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                          사용 {scopeUsed} / 발생 {scopeTotal}일
+                        </p>
+                      </div>
+                      <div className="p-2.5 bg-blue-50 text-blue-600 rounded-xl shrink-0">
+                        <Clock size={20} />
+                      </div>
+                    </button>
+
+                    <div className="dashboard-card flex flex-col justify-between">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">총 잔여 연차</p>
+                          <h3 className="text-2xl font-bold text-slate-800 mt-1 tabular-nums">{scopeRemaining}일</h3>
+                          <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                            1인 평균 {avgRemaining}일 ({scopeList.length}명)
+                          </p>
+                        </div>
+                        <div className="p-2.5 bg-slate-100 text-slate-600 rounded-xl shrink-0">
+                          <Calendar size={20} />
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={() => setAttendanceLeaveFilter(attendanceLeaveFilter === 'high-remaining' ? 'all' : 'high-remaining')}
+                      className={cn(
+                        "dashboard-card flex items-center justify-between text-left transition-all cursor-pointer",
+                        attendanceLeaveFilter === 'high-remaining'
+                          ? "ring-2 ring-amber-500/30 border-amber-300 bg-amber-50/20"
+                          : "hover:border-amber-200"
+                      )}
+                    >
+                      <div>
+                        <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">잔여 5일 이상</p>
+                        <h3 className="text-2xl font-bold text-amber-600 mt-1 tabular-nums">{highRemainingCount}명</h3>
+                        <p className="text-[11px] text-amber-600/80 mt-0.5">연차 사용 촉진 대상 필터</p>
+                      </div>
+                      <div className="p-2.5 bg-amber-50 text-amber-600 rounded-xl shrink-0">
+                        <Target size={20} />
+                      </div>
+                    </button>
+
+                    <div className="dashboard-card flex flex-col justify-between">
+                      <button
+                        onClick={() => setAttendanceLeaveFilter(attendanceLeaveFilter === 'overused' ? 'all' : 'overused')}
+                        className="flex items-center justify-between text-left cursor-pointer"
+                      >
+                        <div>
+                          <p className="text-xs text-slate-400 font-semibold uppercase tracking-wider">소진완료 · 초과사용</p>
+                          <h3 className="text-2xl font-bold text-rose-600 mt-1 tabular-nums">{depletedOrOverusedCount}명</h3>
+                          <p className="text-[11px] text-rose-500/80 mt-0.5 tabular-nums">
+                            {overusedCount > 0 ? `음수 초과 ${overusedCount}명 포함` : '초과 사용 인원 없음'}
+                          </p>
+                        </div>
+                        <div className="p-2.5 bg-rose-50 text-rose-600 rounded-xl shrink-0">
+                          <AlertTriangle size={20} />
+                        </div>
+                      </button>
+                      <button
+                        onClick={() => setShowAttendanceCharts(!showAttendanceCharts)}
+                        className={cn(
+                          "mt-2 w-full py-1 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer border",
+                          showAttendanceCharts
+                            ? "bg-blue-600 text-white border-blue-600"
+                            : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                        )}
+                      >
+                        <BarChart3 size={12} />
+                        <span>{showAttendanceCharts ? '월별·팀별 현황 접기' : '월별·팀별 현황 보기'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {showAttendanceCharts && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      className="grid grid-cols-1 lg:grid-cols-2 gap-4"
+                    >
+                      <div className="dashboard-card">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="text-sm font-bold text-slate-800">{now.getFullYear()}년 월별 연차 사용 추이 (일)</h3>
+                          <span className="text-[11px] text-slate-400">결재종결 기준</span>
+                        </div>
+                        <LeaveMonthlyUsageChart data={scopeList} year={now.getFullYear()} />
+                      </div>
+                      <div className="dashboard-card">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="text-sm font-bold text-slate-800">팀별 평균 연차 소진율 (%)</h3>
+                          <span className="text-[11px] text-slate-400">높은 순 정렬</span>
+                        </div>
+                        <TeamLeaveUsageChart data={scopeList} />
+                      </div>
+                    </motion.div>
+                  )}
+                </>
+              );
+            })()}
+
             {/* 수습현황 상단 요약 카드 */}
             {activeTab === 'probation' && (() => {
               const probationList = activeEmployees.filter(e => getProbationStatus(e) === '수습');
@@ -1062,43 +1173,83 @@ export const Dashboard = ({ token }: DashboardProps) => {
                         onChange={(e) => setSearchTerm(e.target.value)}
                       />
                     </div>
-                    {activeTab === 'attendance' && (
-                      <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 shadow-sm shrink-0 h-8">
-                        <button
-                          onClick={() => setAttendanceStatusFilter('active')}
-                          className={cn(
-                            "px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-semibold transition-all cursor-pointer h-7 flex items-center",
-                            attendanceStatusFilter === 'active'
-                              ? "bg-white text-slate-800 shadow-sm"
-                              : "text-slate-500 hover:text-slate-700"
+                    {activeTab === 'attendance' && (() => {
+                      const teamOptions = Array.from(new Set(employees.map(e => e.team).filter(Boolean))).sort();
+                      const leaveMeta = getLeaveSyncMeta();
+                      const syncedDate = leaveMeta.latestDate || (() => {
+                        try {
+                          const raw = localStorage.getItem('hr_leave_meta');
+                          return raw ? JSON.parse(raw).latestDate : '';
+                        } catch { return ''; }
+                      })();
+
+                      return (
+                        <>
+                          <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 shadow-sm shrink-0 h-8">
+                            <button
+                              onClick={() => setAttendanceStatusFilter('active')}
+                              className={cn(
+                                "px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-semibold transition-all cursor-pointer h-7 flex items-center",
+                                attendanceStatusFilter === 'active'
+                                  ? "bg-white text-slate-800 shadow-sm"
+                                  : "text-slate-500 hover:text-slate-700"
+                              )}
+                            >
+                              재직자
+                            </button>
+                            <button
+                              onClick={() => setAttendanceStatusFilter('retired')}
+                              className={cn(
+                                "px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-semibold transition-all cursor-pointer h-7 flex items-center",
+                                attendanceStatusFilter === 'retired'
+                                  ? "bg-white text-slate-800 shadow-sm"
+                                  : "text-slate-500 hover:text-slate-700"
+                              )}
+                            >
+                              퇴직자
+                            </button>
+                            <button
+                              onClick={() => setAttendanceStatusFilter('all')}
+                              className={cn(
+                                "px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-semibold transition-all cursor-pointer h-7 flex items-center",
+                                attendanceStatusFilter === 'all'
+                                  ? "bg-white text-slate-800 shadow-sm"
+                                  : "text-slate-500 hover:text-slate-700"
+                              )}
+                            >
+                              전체
+                            </button>
+                          </div>
+
+                          <select
+                            value={attendanceTeamFilter}
+                            onChange={(e) => setAttendanceTeamFilter(e.target.value)}
+                            className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-600 outline-blue-500 focus:bg-white transition-all shadow-sm cursor-pointer h-8"
+                          >
+                            <option value="all">팀: 전체</option>
+                            {teamOptions.map(t => (
+                              <option key={t} value={t}>{t}</option>
+                            ))}
+                          </select>
+
+                          {attendanceLeaveFilter !== 'all' && (
+                            <button
+                              onClick={() => setAttendanceLeaveFilter('all')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-xs font-semibold h-8 cursor-pointer hover:bg-blue-100"
+                            >
+                              <span>{attendanceLeaveFilter === 'high-remaining' ? '잔여 5일 이상' : '소진완료·초과'}</span>
+                              <X size={12} />
+                            </button>
                           )}
-                        >
-                          재직자
-                        </button>
-                        <button
-                          onClick={() => setAttendanceStatusFilter('retired')}
-                          className={cn(
-                            "px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-semibold transition-all cursor-pointer h-7 flex items-center",
-                            attendanceStatusFilter === 'retired'
-                              ? "bg-white text-slate-800 shadow-sm"
-                              : "text-slate-500 hover:text-slate-700"
+
+                          {syncedDate && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200/80 rounded-lg text-[11px] font-semibold h-8 tabular-nums">
+                              근태 반영: ~{syncedDate}
+                            </span>
                           )}
-                        >
-                          퇴직자
-                        </button>
-                        <button
-                          onClick={() => setAttendanceStatusFilter('all')}
-                          className={cn(
-                            "px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-semibold transition-all cursor-pointer h-7 flex items-center",
-                            attendanceStatusFilter === 'all'
-                              ? "bg-white text-slate-800 shadow-sm"
-                              : "text-slate-500 hover:text-slate-700"
-                          )}
-                        >
-                          전체
-                        </button>
-                      </div>
-                    )}
+                        </>
+                      );
+                    })()}
                     {activeTab === 'status' && (
                       <>
                         {/* 컬럼 뷰 프리셋 토글 */}
@@ -1171,15 +1322,16 @@ export const Dashboard = ({ token }: DashboardProps) => {
                     <tr className="border-b border-slate-100 text-left">
                       {activeTab === 'attendance' ? (
                         <>
-                          {renderSortableHeader('팀명', 'team', 'left', 'text-xs sm:text-sm')}
-                          {renderSortableHeader('직급', 'rank', 'left', 'text-xs sm:text-sm')}
-                          {renderSortableHeader('성명', 'name', 'left', 'min-w-[80px] text-xs sm:text-sm')}
-                          {renderSortableHeader('입사일', 'hireDate', 'left', 'text-xs sm:text-sm')}
-                          {renderSortableHeader('퇴사일', 'resignationDate', 'left', 'text-xs sm:text-sm')}
-                          {renderSortableHeader('발생', 'totalLeave', 'center', 'text-xs sm:text-sm')}
-                          {renderSortableHeader('사용', 'usedLeave', 'center', 'text-xs sm:text-sm')}
-                          {renderSortableHeader('잔여', 'remainingLeave', 'center', 'text-xs sm:text-sm')}
-                          <th className="px-2.5 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-right text-xs sm:text-sm whitespace-nowrap">관리</th>
+                          {renderSortableHeader('성명', 'name', 'left', 'sticky left-0 z-10 bg-slate-50 min-w-[96px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('팀명', 'team', 'left', 'min-w-[110px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('직급', 'rank', 'left', 'min-w-[90px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('입사일', 'hireDate', 'left', 'min-w-[100px] text-[13px] sm:text-sm')}
+                          {attendanceStatusFilter !== 'active' && renderSortableHeader('퇴사일', 'resignationDate', 'left', 'min-w-[100px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('발생', 'totalLeave', 'center', 'min-w-[68px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('사용', 'usedLeave', 'center', 'min-w-[68px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('잔여', 'remainingLeave', 'center', 'min-w-[78px] text-[13px] sm:text-sm')}
+                          {renderSortableHeader('소진율', 'usageRate', 'center', 'min-w-[120px] text-[13px] sm:text-sm')}
+                          <th className="px-3 py-3 sm:px-4 sm:py-3.5 font-semibold text-slate-500 bg-slate-50/50 text-right text-[13px] sm:text-sm whitespace-nowrap min-w-[92px]">내역/관리</th>
                         </>
                       ) : activeTab === 'probation' ? (
                         <>
@@ -1262,6 +1414,10 @@ export const Dashboard = ({ token }: DashboardProps) => {
                             comparison = (a.usedLeave || 0) - (b.usedLeave || 0);
                           } else if (key === 'remainingLeave') {
                             comparison = (a.remainingLeave || 0) - (b.remainingLeave || 0);
+                          } else if (key === 'usageRate') {
+                            const rateA = (a.totalLeave || 0) > 0 ? (a.usedLeave || 0) / (a.totalLeave || 1) : 0;
+                            const rateB = (b.totalLeave || 0) > 0 ? (b.usedLeave || 0) / (b.totalLeave || 1) : 0;
+                            comparison = rateA - rateB;
                           } else if (key === 'yearsInRank') {
                             comparison = getYearsFromPColumn(a.yearsInRank) - getYearsFromPColumn(b.yearsInRank);
                           } else if (key === 'duration') {
@@ -1319,47 +1475,38 @@ export const Dashboard = ({ token }: DashboardProps) => {
                         if (activeTab === 'attendance') {
                           const totalLeave = emp.totalLeave || 0;
                           const usedLeave = emp.usedLeave || 0;
-                          const remainingLeave = emp.remainingLeave || 0;
+                          const remainingLeave = emp.remainingLeave ?? Number((totalLeave - usedLeave).toFixed(2));
+                          const usageRate = totalLeave > 0 ? Math.round((usedLeave / totalLeave) * 100) : 0;
+                          const clampedRate = Math.min(100, Math.max(0, usageRate));
+                          const isOverused = remainingLeave < 0;
+                          const recordCount = emp.leaveRecords?.length || 0;
 
                           return (
                             <tr 
                               key={`${emp.id}-${idx}`} 
-                              className="border-b border-slate-50 hover:bg-slate-50/50 transition-colors group"
+                              className="border-b border-slate-100/80 even:bg-slate-50/40 hover:bg-blue-50/30 transition-colors group"
                             >
-                              {/* 팀명 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm font-medium whitespace-nowrap">
-                                {editingId === emp.id ? (
-                                  <input 
-                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-full"
-                                    value={editValues.team || emp.team}
-                                    onChange={(e) => setEditValues({ ...editValues, team: e.target.value })}
-                                  />
-                                ) : formatTeamName(emp.team)}
-                              </td>
-                              {/* 직급 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm font-medium whitespace-nowrap">
-                                {editingId === emp.id ? (
-                                  <input 
-                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-full"
-                                    value={editValues.rank || emp.rank}
-                                    onChange={(e) => setEditValues({ ...editValues, rank: e.target.value })}
-                                  />
-                                ) : formatRankName(emp.rank)}
-                              </td>
-                              {/* 성명 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 font-bold text-slate-900 text-xs sm:text-sm whitespace-nowrap">
+                              {/* 성명 (sticky) */}
+                              <td className="sticky left-0 z-10 bg-white group-hover:bg-blue-50/30 px-3 py-3.5 sm:px-4 font-bold text-slate-900 min-w-[96px] text-[13px] sm:text-sm whitespace-nowrap">
                                 <div className="flex items-center gap-1.5">
                                   {editingId === emp.id ? (
                                     <input 
-                                      className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-full"
-                                      value={editValues.name || emp.name}
+                                      className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-24"
+                                      value={editValues.name ?? emp.name}
                                       onChange={(e) => setEditValues({ ...editValues, name: e.target.value })}
                                     />
                                   ) : (
                                     <>
-                                      <span>{emp.name}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setSelectedLeaveEmployee(emp)}
+                                        className="hover:text-blue-600 transition-colors cursor-pointer text-left"
+                                        title="연차 사용 내역 보기"
+                                      >
+                                        {emp.name}
+                                      </button>
                                       {emp.status === '퇴직' && (
-                                        <span className="inline-flex items-center justify-center bg-rose-50 text-rose-600 border border-rose-100 text-[9px] px-1.5 py-0.5 rounded-full font-bold shrink-0">
+                                        <span className="inline-flex items-center justify-center bg-rose-50 text-rose-600 border border-rose-200 text-[9px] px-1.5 py-0.5 rounded-full font-bold shrink-0">
                                           퇴직
                                         </span>
                                       )}
@@ -1367,63 +1514,152 @@ export const Dashboard = ({ token }: DashboardProps) => {
                                   )}
                                 </div>
                               </td>
-                              {/* 입사일 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm font-medium whitespace-nowrap">
+                              {/* 팀명 */}
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap">
                                 {editingId === emp.id ? (
                                   <input 
-                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-full"
-                                    value={editValues.hireDate || emp.hireDate}
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-28"
+                                    value={editValues.team ?? emp.team}
+                                    onChange={(e) => setEditValues({ ...editValues, team: e.target.value })}
+                                  />
+                                ) : formatTeamName(emp.team)}
+                              </td>
+                              {/* 직급 */}
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-600 text-[13px] sm:text-sm whitespace-nowrap">
+                                {editingId === emp.id ? (
+                                  <input 
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-24"
+                                    value={editValues.rank ?? emp.rank}
+                                    onChange={(e) => setEditValues({ ...editValues, rank: e.target.value })}
+                                  />
+                                ) : formatRankName(emp.rank)}
+                              </td>
+                              {/* 입사일 */}
+                              <td className="px-3 py-3.5 sm:px-4 text-slate-500 text-[13px] sm:text-sm whitespace-nowrap tabular-nums">
+                                {editingId === emp.id ? (
+                                  <input 
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-24"
+                                    value={editValues.hireDate ?? emp.hireDate}
                                     onChange={(e) => setEditValues({ ...editValues, hireDate: e.target.value })}
                                   />
                                 ) : emp.hireDate}
                               </td>
-                              {/* 퇴사일 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-slate-500 text-xs sm:text-sm font-medium whitespace-nowrap">
-                                {editingId === emp.id ? (
-                                  <input 
-                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-full"
-                                    value={editValues.resignationDate || emp.resignationDate || ''}
-                                    onChange={(e) => setEditValues({ ...editValues, resignationDate: e.target.value })}
-                                  />
-                                ) : (emp.resignationDate || '-')}
-                              </td>
+                              {/* 퇴사일 (퇴직자/전체 보기일 때만 표시) */}
+                              {attendanceStatusFilter !== 'active' && (
+                                <td className="px-3 py-3.5 sm:px-4 text-slate-500 text-[13px] sm:text-sm whitespace-nowrap tabular-nums">
+                                  {editingId === emp.id ? (
+                                    <input 
+                                      className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-24"
+                                      value={editValues.resignationDate ?? emp.resignationDate ?? ''}
+                                      onChange={(e) => setEditValues({ ...editValues, resignationDate: e.target.value })}
+                                    />
+                                  ) : (emp.resignationDate || '-')}
+                                </td>
+                              )}
                               {/* 발생 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-center font-semibold text-slate-600 text-xs sm:text-sm whitespace-nowrap">
-                                {totalLeave}
+                              <td className="px-3 py-3.5 sm:px-4 text-center font-semibold text-slate-700 text-[13px] sm:text-sm whitespace-nowrap tabular-nums">
+                                {editingId === emp.id ? (
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-16 text-center tabular-nums"
+                                    value={editValues.totalLeave ?? totalLeave}
+                                    onChange={(e) => setEditValues({ ...editValues, totalLeave: parseFloat(e.target.value) || 0 })}
+                                  />
+                                ) : totalLeave}
                               </td>
                               {/* 사용 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-center text-rose-500 font-semibold text-xs sm:text-sm whitespace-nowrap">
-                                {usedLeave}
+                              <td className="px-3 py-3.5 sm:px-4 text-center text-rose-500 font-semibold text-[13px] sm:text-sm whitespace-nowrap tabular-nums">
+                                {editingId === emp.id ? (
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    className="border border-slate-200 rounded px-1.5 py-0.5 outline-blue-500 focus:bg-white text-xs sm:text-sm w-16 text-center tabular-nums"
+                                    value={editValues.usedLeave ?? usedLeave}
+                                    onChange={(e) => setEditValues({ ...editValues, usedLeave: parseFloat(e.target.value) || 0 })}
+                                  />
+                                ) : usedLeave}
                               </td>
                               {/* 잔여 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-center text-blue-600 font-semibold text-xs sm:text-sm whitespace-nowrap">
-                                {remainingLeave}
+                              <td className="px-3 py-3.5 sm:px-4 text-center whitespace-nowrap tabular-nums">
+                                <span className={cn(
+                                  "font-bold text-[13px] sm:text-sm",
+                                  isOverused
+                                    ? "text-rose-600"
+                                    : remainingLeave === 0
+                                      ? "text-slate-400"
+                                      : "text-blue-600"
+                                )}>
+                                  {remainingLeave}
+                                </span>
+                                {isOverused && (
+                                  <span className="ml-1 inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-rose-50 text-rose-600 border border-rose-200">
+                                    초과
+                                  </span>
+                                )}
                               </td>
-                              {/* 관리 */}
-                              <td className="px-2.5 py-3 sm:px-4 sm:py-3.5 text-right text-xs sm:text-sm whitespace-nowrap">
+                              {/* 소진율 */}
+                              <td className="px-3 py-3.5 sm:px-4 whitespace-nowrap">
+                                <div className="flex items-center justify-center gap-2">
+                                  <div className="w-16 h-1.5 bg-slate-100 rounded-full overflow-hidden shrink-0">
+                                    <div
+                                      className={cn(
+                                        "h-full rounded-full transition-all",
+                                        isOverused
+                                          ? "bg-rose-500"
+                                          : usageRate >= 80
+                                            ? "bg-emerald-500"
+                                            : usageRate >= 50
+                                              ? "bg-blue-500"
+                                              : "bg-amber-400"
+                                      )}
+                                      style={{ width: `${clampedRate}%` }}
+                                    />
+                                  </div>
+                                  <span className={cn(
+                                    "text-xs font-semibold tabular-nums w-9 text-right",
+                                    isOverused ? "text-rose-600" : "text-slate-600"
+                                  )}>
+                                    {usageRate}%
+                                  </span>
+                                </div>
+                              </td>
+                              {/* 내역/관리 */}
+                              <td className="px-3 py-3.5 sm:px-4 text-right text-xs sm:text-sm whitespace-nowrap">
                                 {editingId === emp.id ? (
                                   <div className="flex justify-end gap-1">
-                                     <button 
+                                    <button 
                                       onClick={() => handleSaveEdit(emp.id)}
-                                      className="text-white hover:bg-blue-700 p-1 sm:p-1.5 bg-blue-600 rounded-lg shadow-sm"
+                                      className="text-white hover:bg-blue-700 p-1.5 bg-blue-600 rounded-lg shadow-sm cursor-pointer"
+                                      title="저장"
                                     >
-                                      <Save size={10} className="sm:w-[14px] sm:h-[14px]" />
+                                      <Save size={13} />
                                     </button>
                                     <button 
                                       onClick={() => setEditingId(null)}
-                                      className="text-slate-400 hover:text-slate-600 p-1 sm:p-1.5 bg-slate-100 rounded-lg text-xs"
+                                      className="text-slate-400 hover:text-slate-600 p-1.5 bg-slate-100 rounded-lg text-xs cursor-pointer"
+                                      title="취소"
                                     >
                                       ✕
                                     </button>
                                   </div>
                                 ) : (
-                                  <div className="flex justify-end gap-2">
+                                  <div className="flex items-center justify-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedLeaveEmployee(emp)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition-colors cursor-pointer"
+                                      title="연차 사용 상세 내역"
+                                    >
+                                      <FileText size={12} />
+                                      <span>내역{recordCount > 0 ? `(${recordCount})` : ''}</span>
+                                    </button>
                                     <button 
                                       onClick={() => {
                                         setEditingId(emp.id);
                                         setEditValues(emp);
                                       }}
-                                      className="text-xs text-blue-600 hover:text-blue-700 underline font-medium"
+                                      className="text-xs text-blue-600 hover:text-blue-700 underline font-medium cursor-pointer"
                                     >
                                       수정
                                     </button>
@@ -2424,6 +2660,10 @@ export const Dashboard = ({ token }: DashboardProps) => {
           );
         })()}
 
+        {activeTab === 'monthly-headcount' && (
+          <MonthlyHeadcountView />
+        )}
+
         {activeTab === 'org' && (
           <div className="bg-white rounded-xl border border-slate-100 shadow-sm p-4 sm:p-8">
             <div className="w-full space-y-8">
@@ -2455,6 +2695,111 @@ export const Dashboard = ({ token }: DashboardProps) => {
           </div>
         )}
       </main>
+
+      {/* 직원별 연차 사용 상세 내역 모달 */}
+      {selectedLeaveEmployee && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => setSelectedLeaveEmployee(null)}
+        >
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl max-h-[82vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 bg-slate-50/70">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-base font-bold text-slate-900">{selectedLeaveEmployee.name}</h3>
+                  <span className="text-xs font-medium text-slate-500">
+                    {formatTeamName(selectedLeaveEmployee.team)} · {formatRankName(selectedLeaveEmployee.rank)}
+                  </span>
+                  {selectedLeaveEmployee.status === '퇴직' && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-50 text-rose-600 border border-rose-200">
+                      퇴직 ({selectedLeaveEmployee.resignationDate})
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                  사번 {selectedLeaveEmployee.id} · 입사일 {selectedLeaveEmployee.hireDate}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedLeaveEmployee(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 px-5 py-3.5 bg-white border-b border-slate-100">
+              <div className="rounded-xl bg-slate-50 p-3 text-center">
+                <p className="text-[11px] font-semibold text-slate-400">발생 연차</p>
+                <p className="text-lg font-bold text-slate-800 mt-0.5 tabular-nums">{selectedLeaveEmployee.totalLeave ?? 0}일</p>
+              </div>
+              <div className="rounded-xl bg-rose-50/60 p-3 text-center">
+                <p className="text-[11px] font-semibold text-rose-500">사용 연차</p>
+                <p className="text-lg font-bold text-rose-600 mt-0.5 tabular-nums">{selectedLeaveEmployee.usedLeave ?? 0}일</p>
+              </div>
+              <div className="rounded-xl bg-blue-50/60 p-3 text-center">
+                <p className="text-[11px] font-semibold text-blue-500">잔여 연차</p>
+                <p className={cn(
+                  "text-lg font-bold mt-0.5 tabular-nums",
+                  (selectedLeaveEmployee.remainingLeave ?? 0) < 0 ? "text-rose-600" : "text-blue-600"
+                )}>
+                  {selectedLeaveEmployee.remainingLeave ?? 0}일
+                </p>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-4">
+              {selectedLeaveEmployee.leaveRecords && selectedLeaveEmployee.leaveRecords.length > 0 ? (
+                <table className="w-full text-xs sm:text-sm border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-100 text-left text-slate-400">
+                      <th className="py-2 pr-3 font-semibold">기간</th>
+                      <th className="py-2 px-2 font-semibold text-center">구분</th>
+                      <th className="py-2 px-2 font-semibold text-center">일수</th>
+                      <th className="py-2 pl-2 font-semibold">사유 / 신청내역</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {selectedLeaveEmployee.leaveRecords.map((rec, i) => (
+                      <tr key={i} className="border-b border-slate-50 hover:bg-slate-50/70">
+                        <td className="py-2.5 pr-3 text-slate-700 font-medium whitespace-nowrap tabular-nums">
+                          {rec.startDate === rec.endDate ? rec.startDate : `${rec.startDate} ~ ${rec.endDate}`}
+                        </td>
+                        <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                          <span className={cn(
+                            "inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold border",
+                            rec.type === '연차'
+                              ? "bg-blue-50 text-blue-700 border-blue-200"
+                              : "bg-amber-50 text-amber-700 border-amber-200"
+                          )}>
+                            {rec.type}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-2 text-center font-bold text-slate-700 tabular-nums whitespace-nowrap">
+                          {rec.days}일
+                        </td>
+                        <td className="py-2.5 pl-2 text-slate-500 text-xs break-keep">
+                          {rec.reason || '-'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <div className="py-12 text-center text-slate-400 text-sm">
+                  결재종결된 연차 사용 내역이 없습니다.
+                </div>
+              )}
+            </div>
+          </motion.div>
+        </div>
+      )}
 
       <footer className="mt-12 flex flex-col sm:flex-row items-center justify-between py-6 border-t border-slate-100 gap-4">
         <div className="flex items-center gap-6">
